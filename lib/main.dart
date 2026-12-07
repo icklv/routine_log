@@ -77,7 +77,7 @@ class Notifier {
     themeVersion.value++; // 오늘 화면으로 새로고침
   }
 
-  // 알림 버튼(먹었어요/아직이에요/헷갈려요) → 기록 저장
+  // 알림 버튼(먹었어요/모르겠어요/약이 없어요) → 기록 저장
   static Future<void> handleAction(NotificationResponse r) async {
     final action = r.actionId;
     final payload = r.payload;
@@ -98,6 +98,7 @@ class Notifier {
       'done': RecordStatus.done,
       'notYet': RecordStatus.notYet,
       'unsure': RecordStatus.unsure,
+      'noMed': RecordStatus.noMed,
     }[action];
     if (status == null) return;
     final parts = payload.split('|'); // 복용id|날짜
@@ -157,8 +158,8 @@ class Notifier {
       priority: Priority.high,
       actions: <AndroidNotificationAction>[
         AndroidNotificationAction('done', '먹었어요', cancelNotification: true),
-        AndroidNotificationAction('notYet', '아직이에요', cancelNotification: true),
-        AndroidNotificationAction('unsure', '헷갈려요', cancelNotification: true),
+        AndroidNotificationAction('unsure', '모르겠어요', cancelNotification: true),
+        AndroidNotificationAction('noMed', '약이 없어요', cancelNotification: true),
       ],
     ),
   );
@@ -191,7 +192,9 @@ class Notifier {
     for (int i = 0; i < slots.length; i++) {
       final slot = slots[i];
       final rec = await Store.loadRecord(today, slot.id);
-      final doneToday = rec?.status == RecordStatus.done;
+      // 먹었거나 약이 없으면 그날 남은 잔소리는 그만
+      final doneToday =
+          rec?.status == RecordStatus.done || rec?.status == RecordStatus.noMed;
 
       if (!slot.isGap || i == 0) {
         // 시간 고정: 오늘부터 14일치 미리 예약 (오늘 먹었으면 오늘 건 빼기)
@@ -220,6 +223,7 @@ class Notifier {
 
     // 🎒 챙김 알림 (켜져 있을 때만, 오늘 다 챙겼으면 오늘 건 빼기)
     final (on, ch, cm) = await CheckStore.loadAlarm();
+    final alarmDays = await CheckStore.loadAlarmDays();
     final items = await CheckStore.loadItems();
     if (on && items.isNotEmpty) {
       final todayChecked = await CheckStore.loadChecked(today);
@@ -228,6 +232,7 @@ class Notifier {
       for (int day = 0; day < 14; day++) {
         if (day == 0 && allDone) continue;
         final d = today.add(Duration(days: day));
+        if (!alarmDays.contains(d.weekday)) continue; // 안 나가는 요일은 건너뛰기
         final when = tz.TZDateTime(tz.local, d.year, d.month, d.day, ch, cm);
         if (!when.isAfter(nowTz)) continue;
         await plugin.zonedSchedule(
@@ -399,7 +404,8 @@ class RoutineLogApp extends StatelessWidget {
 
 // ───────────────────────── 데이터 ─────────────────────────
 
-enum RecordStatus { none, done, notYet, unsure }
+// notYet(아직이에요)은 예전 기록 보여주려고 남겨둠
+enum RecordStatus { none, done, notYet, unsure, noMed }
 
 String emojiOf(RecordStatus s) {
   switch (s) {
@@ -409,6 +415,8 @@ String emojiOf(RecordStatus s) {
       return '⏰';
     case RecordStatus.unsure:
       return '🤔';
+    case RecordStatus.noMed:
+      return '🚫';
     case RecordStatus.none:
       return '';
   }
@@ -421,7 +429,9 @@ String labelOf(RecordStatus s) {
     case RecordStatus.notYet:
       return '아직이에요';
     case RecordStatus.unsure:
-      return '헷갈려요';
+      return '모르겠어요';
+    case RecordStatus.noMed:
+      return '약이 없어요';
     case RecordStatus.none:
       return '미확인';
   }
@@ -600,6 +610,22 @@ class CheckStore {
       prefs.getBool('check_alarm_on') ?? false,
       prefs.getInt('check_alarm_h') ?? 8,
       prefs.getInt('check_alarm_m') ?? 30,
+    );
+  }
+
+  // 챙김 알림 받을 요일 (1=월 ... 7=일), 처음엔 평일만
+  static Future<Set<int>> loadAlarmDays() async {
+    final prefs = await SharedPreferences.getInstance();
+    final l =
+        prefs.getStringList('check_alarm_days') ?? ['1', '2', '3', '4', '5'];
+    return l.map(int.parse).toSet();
+  }
+
+  static Future<void> saveAlarmDays(Set<int> days) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(
+      'check_alarm_days',
+      days.map((d) => '$d').toList(),
     );
   }
 
@@ -1422,7 +1448,17 @@ class _TodayScreenState extends State<TodayScreen> with WidgetsBindingObserver {
     final items = List<String>.from(checkItems);
     final ctrl = TextEditingController();
     var (alarmOn, alarmH, alarmM) = await CheckStore.loadAlarm();
+    final alarmDays = await CheckStore.loadAlarmDays();
     if (!mounted) return;
+
+    String daysText() {
+      if (alarmDays.length == 7) return '매일';
+      if (alarmDays.length == 5 && alarmDays.every((d) => d <= 5)) return '평일';
+      if (alarmDays.length == 2 && alarmDays.containsAll([6, 7])) return '주말';
+      if (alarmDays.isEmpty) return '요일 없음';
+      const names = ['월', '화', '수', '목', '금', '토', '일'];
+      return (alarmDays.toList()..sort()).map((d) => names[d - 1]).join('·');
+    }
 
     final saved = await showModalBottomSheet<bool>(
       context: context,
@@ -1560,7 +1596,7 @@ class _TodayScreenState extends State<TodayScreen> with WidgetsBindingObserver {
                               ),
                               Text(
                                 alarmOn
-                                    ? '매일 ${timeTextHM(alarmH, alarmM)} (눌러서 변경)'
+                                    ? '${daysText()} ${timeTextHM(alarmH, alarmM)} (눌러서 변경)'
                                     : '꺼져 있어요',
                                 style: TextStyle(
                                   fontSize: 13,
@@ -1579,6 +1615,57 @@ class _TodayScreenState extends State<TodayScreen> with WidgetsBindingObserver {
                     ],
                   ),
                 ),
+                if (alarmOn) ...[
+                  SizedBox(height: 10),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      for (int d = 1; d <= 7; d++)
+                        GestureDetector(
+                          onTap: () => setSheet(
+                            () => alarmDays.contains(d)
+                                ? alarmDays.remove(d)
+                                : alarmDays.add(d),
+                          ),
+                          child: AnimatedContainer(
+                            duration: Duration(milliseconds: 150),
+                            width: 40,
+                            height: 40,
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: alarmDays.contains(d)
+                                  ? AppColors.pink
+                                  : Colors.white,
+                              shape: BoxShape.circle,
+                              border: Border.all(
+                                color: alarmDays.contains(d)
+                                    ? AppColors.pink
+                                    : AppColors.beige,
+                                width: 1.5,
+                              ),
+                            ),
+                            child: Text(
+                              ['월', '화', '수', '목', '금', '토', '일'][d - 1],
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w600,
+                                color: alarmDays.contains(d)
+                                    ? Colors.white
+                                    : (d >= 6
+                                          ? AppColors.pink
+                                          : AppColors.brown),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                  SizedBox(height: 6),
+                  Text(
+                    '나가는 요일만 골라두면 그날만 알림이 와요',
+                    style: TextStyle(fontSize: 12, color: AppColors.brownLight),
+                  ),
+                ],
                 SizedBox(height: 24),
                 SizedBox(
                   width: double.infinity,
@@ -1607,6 +1694,7 @@ class _TodayScreenState extends State<TodayScreen> with WidgetsBindingObserver {
     if (saved == true) {
       await CheckStore.saveItems(items);
       await CheckStore.saveAlarm(alarmOn, alarmH, alarmM);
+      await CheckStore.saveAlarmDays(alarmDays);
       checked = checked.where(items.contains).toSet();
       await CheckStore.saveChecked(today, checked);
       setState(() => checkItems = items);
@@ -1733,8 +1821,8 @@ class _TodayScreenState extends State<TodayScreen> with WidgetsBindingObserver {
             children: [
               for (final s in [
                 RecordStatus.done,
-                RecordStatus.notYet,
                 RecordStatus.unsure,
+                RecordStatus.noMed,
               ]) ...[
                 Expanded(
                   child: _SmallButton(
@@ -1743,7 +1831,7 @@ class _TodayScreenState extends State<TodayScreen> with WidgetsBindingObserver {
                     onTap: () => onTapStatus(slot, s),
                   ),
                 ),
-                if (s != RecordStatus.unsure) SizedBox(width: 8),
+                if (s != RecordStatus.noMed) SizedBox(width: 8),
               ],
             ],
           ),
@@ -2336,7 +2424,7 @@ class _ReportScreenState extends State<ReportScreen> {
     );
     b.writeln(
       '복용: ${countStatus(RecordStatus.done)}/$totalDoses회 ($percentText)'
-      ' · 아직 ${countStatus(RecordStatus.notYet)} · 헷갈림 ${countStatus(RecordStatus.unsure)}',
+      ' · 모르겠어요 ${countStatus(RecordStatus.unsure)} · 약 없음 ${countStatus(RecordStatus.noMed)}',
     );
     b.writeln(
       '컨디션: ' +
