@@ -53,8 +53,23 @@ class Notifier {
     '오매 속 터져불겄네! 약부터 묵어!',
   ];
 
-  // 단계 사이 간격 (분)
+  // 처음 3번 알림 간격 (분)
   static const stageOffsets = [0, 30, 60];
+  // 그 뒤로도 기록 안 하면 1시간마다, 이 시각(밤 10시)까지 계속
+  static const nagUntilHour = 22;
+  // 계속 울리는 알림은 며칠치만 미리 예약 (폰의 예약 개수 제한 때문)
+  static const nagDays = 3;
+
+  // 복용 시간 기준 몇 분 뒤에 울릴지 목록
+  static List<int> nagOffsets(int hour, int minute, int day) {
+    final offsets = [...stageOffsets];
+    if (day >= nagDays) return offsets;
+    final last = nagUntilHour * 60 - (hour * 60 + minute);
+    for (int m = offsets.last + 60; m <= last; m += 60) {
+      offsets.add(m);
+    }
+    return offsets;
+  }
 
   static Future<void> init({bool background = false}) async {
     if (kIsWeb) return;
@@ -149,14 +164,18 @@ class Notifier {
   ];
 
   // 복용 알림 (버튼 3개 달림)
-  static const _doseDetails = NotificationDetails(
+  // timeoutMs: 다음 잔소리가 올 때쯤 이전 알림은 사라지게 (알림창에 안 쌓이게)
+  static NotificationDetails _doseDetails({
+    int? timeoutMs,
+  }) => NotificationDetails(
     android: AndroidNotificationDetails(
       'dose_channel',
       '복용 알림',
       channelDescription: '약 먹을 시간 알림',
       importance: Importance.max,
       priority: Priority.high,
-      actions: <AndroidNotificationAction>[
+      timeoutAfter: timeoutMs,
+      actions: const <AndroidNotificationAction>[
         AndroidNotificationAction('done', '먹었어요', cancelNotification: true),
         AndroidNotificationAction('unsure', '모르겠어요', cancelNotification: true),
         AndroidNotificationAction('noMed', '약이 없어요', cancelNotification: true),
@@ -176,14 +195,24 @@ class Notifier {
       stage1[_rand.nextInt(stage1.length)],
       '알림 테스트예요 🌱 (버튼은 모양만 확인용)',
       tz.TZDateTime.now(tz.local).add(Duration(seconds: 10)),
-      _doseDetails,
+      _doseDetails(),
       androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
     );
   }
 
   // 전체 알림 다시 맞추기 (기록 바뀔 때마다 호출)
-  static Future<void> rescheduleAll() async {
-    if (kIsWeb) return;
+  // 여러 번 겹쳐 불려도 꼬이지 않게 차례대로 실행
+  static Future<void> _queue = Future.value();
+  static Future<void> rescheduleAll() {
+    if (kIsWeb) return Future.value();
+    final run = _queue.then((_) => _rescheduleAll());
+    _queue = run.catchError((_) {});
+    return run;
+  }
+
+  static Future<void> _rescheduleAll() async {
+    // 알림 버튼으로 저장한 최신 기록까지 다시 읽기
+    await (await SharedPreferences.getInstance()).reload();
     await plugin.cancelAll();
     final slots = await Store.loadSlots();
     final now = DateTime.now();
@@ -192,9 +221,12 @@ class Notifier {
     for (int i = 0; i < slots.length; i++) {
       final slot = slots[i];
       final rec = await Store.loadRecord(today, slot.id);
-      // 먹었거나 약이 없으면 그날 남은 잔소리는 그만
+      // 뭐라도 기록했으면 그날 남은 잔소리는 그만
+      // ('모르겠어요'도 멈춤 - 이미 먹었는데 또 먹으면 안 되니까)
       final doneToday =
-          rec?.status == RecordStatus.done || rec?.status == RecordStatus.noMed;
+          rec?.status == RecordStatus.done ||
+          rec?.status == RecordStatus.unsure ||
+          rec?.status == RecordStatus.noMed;
 
       if (!slot.isGap || i == 0) {
         // 시간 고정: 오늘부터 14일치 미리 예약 (오늘 먹었으면 오늘 건 빼기)
@@ -256,16 +288,20 @@ class Notifier {
   ) async {
     final now = tz.TZDateTime.now(tz.local);
     final lists = [stage1, stage2, stage3];
-    for (int s = 0; s < 3; s++) {
-      final when = base.add(Duration(minutes: stageOffsets[s]));
+    final offsets = nagOffsets(base.hour, base.minute, day);
+    for (int s = 0; s < offsets.length; s++) {
+      final when = base.add(Duration(minutes: offsets[s]));
       if (!when.isAfter(now)) continue;
-      final msgs = lists[s];
+      final msgs = lists[min(s, 2)]; // 4번째부터는 계속 사투리 꾸짖음
+      final isLast = s == offsets.length - 1;
       await plugin.zonedSchedule(
-        slotIdx * 1000 + day * 10 + s,
+        slotIdx * 1000 + day * 40 + s,
         msgs[_rand.nextInt(msgs.length)],
         _body(slot),
         when,
-        _doseDetails,
+        _doseDetails(
+          timeoutMs: isLast ? null : (offsets[s + 1] - offsets[s]) * 60000,
+        ),
         androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
         payload: '${slot.id}|${dateStr(base)}',
       );
@@ -989,6 +1025,47 @@ class Store {
   }
 }
 
+// 이미 있는 기록을 바꿀 때 물어보는 창
+Future<bool> confirmChange(
+  BuildContext context,
+  DoseSlot slot,
+  RecordStatus current,
+  RecordStatus newStatus,
+) async {
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      backgroundColor: AppColors.cream,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+      title: Text(
+        '기록을 바꿀까요?',
+        style: TextStyle(color: AppColors.brown, fontWeight: FontWeight.bold),
+      ),
+      content: Text(
+        "'${slot.name}'은(는) 이미 '${labelOf(current)}'로 기록했어요.\n'${labelOf(newStatus)}'(으)로 바꿀까요?",
+        style: TextStyle(color: AppColors.brown, height: 1.5),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx, false),
+          child: Text('그대로 둘래요', style: TextStyle(color: AppColors.brownLight)),
+        ),
+        TextButton(
+          onPressed: () => Navigator.pop(ctx, true),
+          child: Text(
+            '바꿀래요',
+            style: TextStyle(
+              color: AppColors.pink,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+        ),
+      ],
+    ),
+  );
+  return ok == true;
+}
+
 // 약 이름 칩
 Widget medChip(String name, {VoidCallback? onDelete}) {
   return Container(
@@ -1062,6 +1139,8 @@ class _TodayScreenState extends State<TodayScreen> with WidgetsBindingObserver {
   }
 
   Future<void> loadAll() async {
+    // 알림 버튼으로 기록한 것도 바로 보이게 새로 읽기
+    await (await SharedPreferences.getInstance()).reload();
     final s = await Store.loadSlots();
     final r = <String, DoseRecord>{};
     for (final slot in s) {
@@ -1107,46 +1186,8 @@ class _TodayScreenState extends State<TodayScreen> with WidgetsBindingObserver {
     if (newStatus == current) return;
 
     if (current != RecordStatus.none) {
-      final ok = await showDialog<bool>(
-        context: context,
-        builder: (_) => AlertDialog(
-          backgroundColor: AppColors.cream,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(24),
-          ),
-          title: Text(
-            '기록을 바꿀까요?',
-            style: TextStyle(
-              color: AppColors.brown,
-              fontWeight: FontWeight.bold,
-            ),
-          ),
-          content: Text(
-            "'${slot.name}'은(는) 이미 '${labelOf(current)}'로 기록했어요.\n'${labelOf(newStatus)}'(으)로 바꿀까요?",
-            style: TextStyle(color: AppColors.brown, height: 1.5),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: Text(
-                '그대로 둘래요',
-                style: TextStyle(color: AppColors.brownLight),
-              ),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: Text(
-                '바꿀래요',
-                style: TextStyle(
-                  color: AppColors.pink,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-            ),
-          ],
-        ),
-      );
-      if (ok != true) return;
+      final ok = await confirmChange(context, slot, current, newStatus);
+      if (!ok) return;
     }
 
     final rec = DoseRecord(newStatus, DateTime.now());
@@ -2814,8 +2855,56 @@ class _CalendarScreenState extends State<CalendarScreen> {
     return records.keys.where((d) => doneOn(d) == slots.length).length;
   }
 
+  // 그날 원래 먹을 시간 (지난 기록 넣을 때 기본값)
+  DateTime plannedTime(DateTime date, int i) {
+    final slot = slots[i];
+    var t = DateTime(date.year, date.month, date.day, slot.hour, slot.minute);
+    if (slot.isGap && i > 0) {
+      final prev = records[date.day]?[slots[i - 1].id];
+      final base = prev?.status == RecordStatus.done
+          ? prev!.time
+          : plannedTime(date, i - 1);
+      t = base.add(Duration(minutes: slot.gapMinutes));
+    }
+    return t;
+  }
+
+  // 달력에서 기록 넣기/고치기 (바뀌었으면 true)
+  Future<bool> editRecord(DateTime date, int i, RecordStatus newStatus) async {
+    final slot = slots[i];
+    final old = records[date.day]?[slot.id];
+    final current = old?.status ?? RecordStatus.none;
+    final now = DateTime.now();
+    var time = old?.time ?? plannedTime(date, i);
+    if (time.isAfter(now)) time = now;
+
+    if (newStatus == RecordStatus.done) {
+      // 먹었어요: 몇 시에 먹었는지 고르기 (이미 '먹었어요'면 시간만 고치기)
+      final t = await showTimePicker(
+        context: context,
+        initialTime: TimeOfDay.fromDateTime(time),
+        helpText: '몇 시쯤 먹었어요?',
+        cancelText: '취소',
+        confirmText: '저장',
+      );
+      if (t == null) return false;
+      time = DateTime(date.year, date.month, date.day, t.hour, t.minute);
+      if (time.isAfter(now)) time = now;
+    } else {
+      if (newStatus == current) return false;
+      if (current != RecordStatus.none &&
+          !await confirmChange(context, slot, current, newStatus)) {
+        return false;
+      }
+    }
+
+    await Store.saveRaw(date, slot.id, DoseRecord(newStatus, time).encode());
+    await loadMonth();
+    Notifier.rescheduleAll();
+    return true;
+  }
+
   void showDayInfo(DateTime date) {
-    final dayRecs = records[date.day] ?? {};
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -2823,117 +2912,151 @@ class _CalendarScreenState extends State<CalendarScreen> {
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
       ),
-      builder: (_) => Padding(
-        padding: EdgeInsets.fromLTRB(24, 28, 24, 36),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(
-              '${date.month}월 ${date.day}일',
-              style: TextStyle(
-                fontSize: 18,
-                fontWeight: FontWeight.bold,
-                color: AppColors.brown,
-              ),
-            ),
-            SizedBox(height: 16),
-            for (final slot in slots)
-              Container(
-                margin: EdgeInsets.only(bottom: 10),
-                padding: EdgeInsets.symmetric(horizontal: 18, vertical: 14),
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(18),
+      builder: (_) => StatefulBuilder(
+        builder: (sheetCtx, setSheet) {
+          final dayRecs = records[date.day] ?? {};
+          return SingleChildScrollView(
+            padding: EdgeInsets.fromLTRB(24, 28, 24, 36),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  '${date.month}월 ${date.day}일',
+                  style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.bold,
+                    color: AppColors.brown,
+                  ),
                 ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
+                SizedBox(height: 16),
+                for (final (i, slot) in slots.indexed)
+                  Container(
+                    margin: EdgeInsets.only(bottom: 10),
+                    padding: EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(18),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(
-                          dayRecs[slot.id] == null
-                              ? '🌫️'
-                              : emojiOf(dayRecs[slot.id]!.status),
-                          style: TextStyle(fontSize: 22),
+                        Row(
+                          children: [
+                            Text(
+                              dayRecs[slot.id] == null
+                                  ? '🌫️'
+                                  : emojiOf(dayRecs[slot.id]!.status),
+                              style: TextStyle(fontSize: 22),
+                            ),
+                            SizedBox(width: 12),
+                            Expanded(
+                              child: Text(
+                                slot.name,
+                                style: TextStyle(
+                                  fontSize: 16,
+                                  color: AppColors.brown,
+                                ),
+                              ),
+                            ),
+                            Text(
+                              dayRecs[slot.id] == null
+                                  ? '미확인'
+                                  : '${labelOf(dayRecs[slot.id]!.status)} · ${timeText(dayRecs[slot.id]!.time)}',
+                              style: TextStyle(
+                                fontSize: 14,
+                                color: AppColors.brownLight,
+                              ),
+                            ),
+                          ],
                         ),
-                        SizedBox(width: 12),
-                        Expanded(
-                          child: Text(
-                            slot.name,
-                            style: TextStyle(
-                              fontSize: 16,
-                              color: AppColors.brown,
+                        if (slot.meds.isNotEmpty) ...[
+                          SizedBox(height: 6),
+                          Padding(
+                            padding: EdgeInsets.only(left: 34),
+                            child: Text(
+                              slot.meds.join(' · '),
+                              style: TextStyle(
+                                fontSize: 13,
+                                color: AppColors.brownLight,
+                              ),
                             ),
                           ),
-                        ),
-                        Text(
-                          dayRecs[slot.id] == null
-                              ? '미확인'
-                              : '${labelOf(dayRecs[slot.id]!.status)} · ${timeText(dayRecs[slot.id]!.time)}',
-                          style: TextStyle(
-                            fontSize: 14,
-                            color: AppColors.brownLight,
-                          ),
+                        ],
+                        SizedBox(height: 12),
+                        // 지난 기록도 여기서 바로 고치기
+                        Row(
+                          children: [
+                            for (final st in [
+                              RecordStatus.done,
+                              RecordStatus.unsure,
+                              RecordStatus.noMed,
+                            ]) ...[
+                              Expanded(
+                                child: _SmallButton(
+                                  label: labelOf(st),
+                                  selected: dayRecs[slot.id]?.status == st,
+                                  onTap: () async {
+                                    final changed = await editRecord(
+                                      date,
+                                      i,
+                                      st,
+                                    );
+                                    if (changed && sheetCtx.mounted) {
+                                      setSheet(() {});
+                                    }
+                                  },
+                                ),
+                              ),
+                              if (st != RecordStatus.noMed) SizedBox(width: 8),
+                            ],
+                          ],
                         ),
                       ],
                     ),
-                    if (slot.meds.isNotEmpty) ...[
-                      SizedBox(height: 6),
-                      Padding(
-                        padding: EdgeInsets.only(left: 34),
-                        child: Text(
-                          slot.meds.join(' · '),
-                          style: TextStyle(
-                            fontSize: 13,
-                            color: AppColors.brownLight,
+                  ),
+                SizedBox(height: 6),
+                GestureDetector(
+                  onTap: () async {
+                    Navigator.pop(context);
+                    if (await showMoodEditor(context, date)) loadMonth();
+                  },
+                  child: Container(
+                    padding: EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+                    decoration: BoxDecoration(
+                      color: AppColors.beige,
+                      borderRadius: BorderRadius.circular(18),
+                    ),
+                    child: Row(
+                      children: [
+                        moodImage(moodMap[date.day], 28),
+                        SizedBox(width: 12),
+                        Expanded(
+                          child: Text(
+                            (periodDays.contains(date.day) ? '🩸 생리 중\n' : '') +
+                                (moodMap[date.day] == null
+                                    ? '컨디션 기록하기'
+                                    : '컨디션 · ${moodMap[date.day]!.label}'
+                                          '${moodMap[date.day]!.memo.isEmpty ? '' : '\n${moodMap[date.day]!.memo}'}'),
+                            style: TextStyle(
+                              fontSize: 15,
+                              color: AppColors.brown,
+                              height: 1.4,
+                            ),
                           ),
                         ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            SizedBox(height: 6),
-            GestureDetector(
-              onTap: () async {
-                Navigator.pop(context);
-                if (await showMoodEditor(context, date)) loadMonth();
-              },
-              child: Container(
-                padding: EdgeInsets.symmetric(horizontal: 18, vertical: 14),
-                decoration: BoxDecoration(
-                  color: AppColors.beige,
-                  borderRadius: BorderRadius.circular(18),
-                ),
-                child: Row(
-                  children: [
-                    moodImage(moodMap[date.day], 28),
-                    SizedBox(width: 12),
-                    Expanded(
-                      child: Text(
-                        (periodDays.contains(date.day) ? '🩸 생리 중\n' : '') +
-                            (moodMap[date.day] == null
-                                ? '컨디션 기록하기'
-                                : '컨디션 · ${moodMap[date.day]!.label}'
-                                      '${moodMap[date.day]!.memo.isEmpty ? '' : '\n${moodMap[date.day]!.memo}'}'),
-                        style: TextStyle(
-                          fontSize: 15,
-                          color: AppColors.brown,
-                          height: 1.4,
+                        Icon(
+                          Icons.edit_outlined,
+                          size: 18,
+                          color: AppColors.brownLight,
                         ),
-                      ),
+                      ],
                     ),
-                    Icon(
-                      Icons.edit_outlined,
-                      size: 18,
-                      color: AppColors.brownLight,
-                    ),
-                  ],
+                  ),
                 ),
-              ),
+              ],
             ),
-          ],
-        ),
+          );
+        },
       ),
     );
   }
