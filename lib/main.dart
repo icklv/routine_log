@@ -8,6 +8,7 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:timezone/data/latest_all.dart' as tzdata;
 import 'package:timezone/timezone.dart' as tz;
+import 'pill_box.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -1104,6 +1105,7 @@ class TodayScreen extends StatefulWidget {
 class _TodayScreenState extends State<TodayScreen> with WidgetsBindingObserver {
   List<DoseSlot> slots = [];
   Map<String, DoseRecord> records = {};
+  Map<String, RecordStatus> weekStatus = {}; // 이번 주 기록 (약통용)
   MoodRecord? mood;
   bool periodToday = false;
   List<String> checkItems = [];
@@ -1147,6 +1149,13 @@ class _TodayScreenState extends State<TodayScreen> with WidgetsBindingObserver {
       final rec = await Store.loadRecord(today, slot.id);
       if (rec != null) r[slot.id] = rec;
     }
+    final w = <String, RecordStatus>{};
+    for (final d in weekDates) {
+      for (final slot in s) {
+        final rec = await Store.loadRecord(d, slot.id);
+        if (rec != null) w[recordKey(d, slot.id)] = rec.status;
+      }
+    }
     final m = await MoodStore.load(today);
     final pd = await PeriodStore.isOn(today);
     final ci = await CheckStore.loadItems();
@@ -1154,6 +1163,7 @@ class _TodayScreenState extends State<TodayScreen> with WidgetsBindingObserver {
     setState(() {
       slots = s;
       records = r;
+      weekStatus = w;
       mood = m;
       periodToday = pd;
       checkItems = ci;
@@ -1161,6 +1171,67 @@ class _TodayScreenState extends State<TodayScreen> with WidgetsBindingObserver {
       loading = false;
     });
     Notifier.rescheduleAll();
+  }
+
+  // 이번 주 일요일 ~ 토요일
+  List<DateTime> get weekDates {
+    final t = today;
+    return [
+      for (int i = 0; i < 7; i++)
+        DateTime(t.year, t.month, t.day - t.weekday % 7 + i),
+    ];
+  }
+
+  // 약통 한 칸에 보여줄 내용 만들기
+  PillDay _pillDay(DateTime d) {
+    final t = today;
+    final isToday = DateUtils.isSameDay(d, t);
+    final statuses = [
+      for (final slot in slots)
+        (isToday
+                ? records[slot.id]?.status
+                : weekStatus[recordKey(d, slot.id)]) ??
+            RecordStatus.none,
+    ];
+
+    String? badge;
+    final done = statuses.every((s) => s == RecordStatus.done);
+    if (isToday) {
+      badge = '오늘';
+    } else if (d.isBefore(t) && !done) {
+      if (statuses.contains(RecordStatus.none)) {
+        badge = '미확인';
+      } else if (statuses.contains(RecordStatus.unsure)) {
+        badge = '모름';
+      } else if (statuses.contains(RecordStatus.notYet)) {
+        badge = '아직';
+      } else {
+        badge = '약 없음';
+      }
+    }
+
+    // 등록한 약 개수만큼 알약 (칸이 좁아서 최대 3개)
+    // 먹었거나 약이 없던 복용은 알약이 사라짐
+    final pills = <bool>[
+      for (int i = 0; i < slots.length; i++)
+        for (int k = 0; k < max(1, slots[i].meds.length); k++)
+          statuses[i] == RecordStatus.done || statuses[i] == RecordStatus.noMed,
+    ];
+    // 3개가 넘으면 복용마다 하나씩만 보여주기
+    final shown = pills.length <= 3
+        ? pills
+        : [
+            for (final s in statuses.take(3))
+              s == RecordStatus.done || s == RecordStatus.noMed,
+          ];
+
+    return PillDay(
+      name: ['일', '월', '화', '수', '목', '금', '토'][d.weekday % 7],
+      badge: badge,
+      isToday: isToday,
+      done: done,
+      pills: shown,
+    );
   }
 
   // 언제 먹을지 안내 문구
@@ -1274,35 +1345,21 @@ class _TodayScreenState extends State<TodayScreen> with WidgetsBindingObserver {
             else if (slots.isEmpty)
               _emptyCard()
             else ...[
-              Container(
-                padding: EdgeInsets.symmetric(vertical: 18),
-                decoration: BoxDecoration(
-                  color: AppColors.beige,
-                  borderRadius: BorderRadius.circular(24),
-                ),
-                child: Column(
-                  children: [
-                    Image.asset(
-                      doneCount == 0
-                          ? 'assets/mood/cup_empty.png' // 아직 하나도 안 먹음
-                          : doneCount == slots.length
-                          ? 'assets/mood/cup_full.png' // 다 먹음
-                          : 'assets/mood/cup_half.png', // 일부만 먹음
-                      width: 72,
-                      height: 72,
-                    ),
-                    SizedBox(height: 6),
-                    Text(
-                      doneCount == slots.length
-                          ? '오늘 다 챙겼어요 💜'
-                          : '오늘 ${slots.length}번 중 $doneCount번 챙겼어요',
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600,
-                        color: AppColors.brown,
-                      ),
-                    ),
-                  ],
+              PillBox(
+                days: [for (final d in weekDates) _pillDay(d)],
+                point: AppColors.pink,
+                text: AppColors.brown,
+              ),
+              SizedBox(height: 16),
+              Text(
+                doneCount == slots.length
+                    ? '오늘 다 챙겼어요 💜'
+                    : '오늘 ${slots.length}번 중 $doneCount번 챙겼어요',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                  color: AppColors.brown,
                 ),
               ),
               SizedBox(height: 16),
