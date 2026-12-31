@@ -3,7 +3,8 @@ import 'dart:math';
 import 'dart:ui' show DartPluginRegistrant;
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show Clipboard, ClipboardData;
+import 'package:flutter/services.dart'
+    show Clipboard, ClipboardData, HapticFeedback;
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:timezone/data/latest_all.dart' as tzdata;
@@ -1106,6 +1107,7 @@ class _TodayScreenState extends State<TodayScreen> with WidgetsBindingObserver {
   List<DoseSlot> slots = [];
   Map<String, DoseRecord> records = {};
   Map<String, RecordStatus> weekStatus = {}; // 이번 주 기록 (약통용)
+  Set<String> hiddenDone = {}; // 뚜껑 열리는 걸 보여주려고 잠깐 안 먹은 척하는 복용
   MoodRecord? mood;
   bool periodToday = false;
   List<String> checkItems = [];
@@ -1156,6 +1158,8 @@ class _TodayScreenState extends State<TodayScreen> with WidgetsBindingObserver {
         if (rec != null) w[recordKey(d, slot.id)] = rec.status;
       }
     }
+    // 알림에서 기록해서 약통으로는 아직 못 본 복용 찾기
+    final fresh = await _freshDone(r);
     final m = await MoodStore.load(today);
     final pd = await PeriodStore.isOn(today);
     final ci = await CheckStore.loadItems();
@@ -1164,13 +1168,46 @@ class _TodayScreenState extends State<TodayScreen> with WidgetsBindingObserver {
       slots = s;
       records = r;
       weekStatus = w;
+      if (fresh.isNotEmpty) hiddenDone = fresh;
       mood = m;
       periodToday = pd;
       checkItems = ci;
       checked = cc.where(ci.contains).toSet();
       loading = false;
     });
+    if (fresh.isNotEmpty) _revealBox();
     Notifier.rescheduleAll();
+  }
+
+  Set<String> _doneIds(Map<String, DoseRecord> recs) => {
+    for (final e in recs.entries)
+      if (e.value.status == RecordStatus.done) e.key,
+  };
+
+  // 약통에서 이미 보여준 복용으로 적어두기 (맨 앞은 날짜)
+  Future<void> _markBoxSeen(Set<String> ids) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList('box_seen', [dateStr(today), ...ids]);
+  }
+
+  // 먹었다고 기록됐지만 약통에서 아직 안 보여준 복용
+  Future<Set<String>> _freshDone(Map<String, DoseRecord> recs) async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getStringList('box_seen') ?? <String>[];
+    final seen = raw.isNotEmpty && raw.first == dateStr(today)
+        ? raw.skip(1).toSet()
+        : <String>{};
+    final done = _doneIds(recs);
+    await _markBoxSeen(done);
+    return done.difference(seen);
+  }
+
+  // 화면이 뜨고 잠깐 뒤에 뚜껑이 톡 열리게
+  Future<void> _revealBox() async {
+    await Future.delayed(Duration(milliseconds: 800));
+    if (!mounted || hiddenDone.isEmpty) return;
+    HapticFeedback.lightImpact();
+    setState(() => hiddenDone = {});
   }
 
   // 이번 주 일요일 ~ 토요일
@@ -1189,7 +1226,9 @@ class _TodayScreenState extends State<TodayScreen> with WidgetsBindingObserver {
     final statuses = [
       for (final slot in slots)
         (isToday
-                ? records[slot.id]?.status
+                ? (hiddenDone.contains(slot.id)
+                      ? RecordStatus.none
+                      : records[slot.id]?.status)
                 : weekStatus[recordKey(d, slot.id)]) ??
             RecordStatus.none,
     ];
@@ -1264,7 +1303,63 @@ class _TodayScreenState extends State<TodayScreen> with WidgetsBindingObserver {
     final rec = DoseRecord(newStatus, DateTime.now());
     await Store.saveRaw(today, slot.id, rec.encode());
     setState(() => records[slot.id] = rec);
+    await _markBoxSeen(_doneIds(records));
     Notifier.rescheduleAll();
+  }
+
+  // 약통의 오늘 칸을 누르면: 아직 안 먹은 복용을 순서대로 '먹었어요'로 기록
+  Future<void> takeFromBox() async {
+    RecordStatus statusOf(DoseSlot s) =>
+        records[s.id]?.status ?? RecordStatus.none;
+    final left = slots.where((s) => statusOf(s) != RecordStatus.done).toList();
+    if (left.isEmpty) return;
+    final slot = left.firstWhere(
+      (s) => statusOf(s) == RecordStatus.none,
+      orElse: () => left.first,
+    );
+
+    // 두 번째 복용부터는 연달아 눌러 잘못 기록되지 않게 한 번 물어보기
+    if (doneCount > 0 && statusOf(slot) == RecordStatus.none) {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: AppColors.cream,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(24),
+          ),
+          title: Text(
+            "'${slot.name}'도 먹었어요?",
+            style: TextStyle(
+              color: AppColors.brown,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text(
+                '아직이요',
+                style: TextStyle(color: AppColors.brownLight),
+              ),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(
+                '먹었어요',
+                style: TextStyle(
+                  color: AppColors.pink,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+      if (ok != true || !mounted) return;
+    }
+
+    HapticFeedback.mediumImpact(); // 톡 하는 진동
+    await onTapStatus(slot, RecordStatus.done);
   }
 
   Future<void> openManage() async {
@@ -1349,6 +1444,7 @@ class _TodayScreenState extends State<TodayScreen> with WidgetsBindingObserver {
                 days: [for (final d in weekDates) _pillDay(d)],
                 point: AppColors.pink,
                 text: AppColors.brown,
+                onTakeToday: takeFromBox,
               ),
               SizedBox(height: 16),
               Text(

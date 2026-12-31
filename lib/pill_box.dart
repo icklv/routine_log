@@ -37,12 +37,14 @@ class PillBox extends StatelessWidget {
   final List<PillDay> days; // 일요일부터 7개
   final Color point;
   final Color text;
+  final VoidCallback? onTakeToday; // 오늘 칸을 눌렀을 때 (먹었어요 기록)
 
   const PillBox({
     super.key,
     required this.days,
     required this.point,
     required this.text,
+    this.onTakeToday,
   });
 
   @override
@@ -50,7 +52,12 @@ class PillBox extends StatelessWidget {
     final c = _BoxColors(point, text);
 
     Widget cell(int i) => Expanded(
-      child: _PillCell(key: ValueKey('pill_$i'), day: days[i], colors: c),
+      child: _PillCell(
+        key: ValueKey('pill_$i'),
+        day: days[i],
+        colors: c,
+        onTake: days[i].isToday ? onTakeToday : null,
+      ),
     );
 
     return Center(
@@ -92,8 +99,14 @@ class PillBox extends StatelessWidget {
 class _PillCell extends StatefulWidget {
   final PillDay day;
   final _BoxColors colors;
+  final VoidCallback? onTake;
 
-  const _PillCell({super.key, required this.day, required this.colors});
+  const _PillCell({
+    super.key,
+    required this.day,
+    required this.colors,
+    this.onTake,
+  });
 
   @override
   State<_PillCell> createState() => _PillCellState();
@@ -122,6 +135,16 @@ class _PillCellState extends State<_PillCell> {
     }
   }
 
+  // 오늘 칸이고 아직 다 안 먹었으면 기록, 나머지는 뚜껑만 열고 닫기
+  void _tap() {
+    final take = widget.onTake;
+    if (take != null && !widget.day.done) {
+      take();
+    } else {
+      _toggle();
+    }
+  }
+
   void _toggle() {
     _turn++;
     setState(() => _flipped = !_flipped);
@@ -138,11 +161,11 @@ class _PillCellState extends State<_PillCell> {
     return Semantics(
       button: true,
       excludeSemantics: true,
-      onTap: _toggle,
+      onTap: _tap,
       label: '${day.name}요일 ${day.badge ?? ''} ${day.done ? '다 먹었어요' : ''}',
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onTap: _toggle,
+        onTap: _tap,
         child: SizedBox(
           height: _height,
           child: Stack(
