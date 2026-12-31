@@ -1328,7 +1328,7 @@ class _TodayScreenState extends State<TodayScreen> with WidgetsBindingObserver {
             borderRadius: BorderRadius.circular(24),
           ),
           title: Text(
-            "'${slot.name}'도 먹었어요?",
+            "'${slotTitle(slot)}'도 먹었어요?",
             style: TextStyle(
               color: AppColors.brown,
               fontWeight: FontWeight.bold,
@@ -1445,6 +1445,10 @@ class _TodayScreenState extends State<TodayScreen> with WidgetsBindingObserver {
                 point: AppColors.pink,
                 text: AppColors.brown,
                 onTakeToday: takeFromBox,
+                onHoldToday: () {
+                  HapticFeedback.mediumImpact();
+                  _openSlots([for (int i = 0; i < slots.length; i++) i]);
+                },
               ),
               SizedBox(height: 16),
               Text(
@@ -1459,7 +1463,8 @@ class _TodayScreenState extends State<TodayScreen> with WidgetsBindingObserver {
                 ),
               ),
               SizedBox(height: 16),
-              for (int i = 0; i < slots.length; i++) _slotCard(i),
+              _slotList(),
+              SizedBox(height: 8),
             ],
             if (!loading) ...[
               SizedBox(height: 6),
@@ -1941,6 +1946,87 @@ class _TodayScreenState extends State<TodayScreen> with WidgetsBindingObserver {
     );
   }
 
+  // 약 이름이 있으면 약 이름, 없으면 복용 이름
+  String slotTitle(DoseSlot slot) =>
+      slot.meds.isEmpty ? slot.name : slot.meds.join(', ');
+
+  // 약통 아래 얇은 목록 (누르면 기록 고르는 창이 열림)
+  Widget _slotList() {
+    return Container(
+      padding: EdgeInsets.symmetric(vertical: 6),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(24),
+        border: Border.all(color: AppColors.beige, width: 1.5),
+      ),
+      child: Column(
+        children: [for (int i = 0; i < slots.length; i++) _slotLine(i)],
+      ),
+    );
+  }
+
+  Widget _slotLine(int i) {
+    final slot = slots[i];
+    final rec = records[slot.id];
+    final info = rec == null
+        ? scheduleText(i)
+        : rec.status == RecordStatus.done
+        ? '${timeText(rec.time)}에 먹었어요'
+        : labelOf(rec.status);
+
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => _openSlots([i]),
+      child: Padding(
+        padding: EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(
+                slotTitle(slot),
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                  color: AppColors.brown,
+                ),
+              ),
+            ),
+            SizedBox(width: 10),
+            Flexible(
+              child: Text(
+                info,
+                textAlign: TextAlign.right,
+                style: TextStyle(fontSize: 14, color: AppColors.brownLight),
+              ),
+            ),
+            SizedBox(width: 4),
+            Icon(Icons.chevron_right, size: 20, color: AppColors.brownLight),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // 기록 고르는 창 (줄을 누르면 하나, 약통을 꾹 누르면 전부)
+  void _openSlots(List<int> indexes) {
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: AppColors.cream,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (_) => SafeArea(
+        child: SingleChildScrollView(
+          padding: EdgeInsets.fromLTRB(20, 0, 20, 10),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [for (final i in indexes) _slotCard(i)],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _slotCard(int i) {
     final slot = slots[i];
     final rec = records[slot.id];
@@ -2022,7 +2108,10 @@ class _TodayScreenState extends State<TodayScreen> with WidgetsBindingObserver {
                   child: _SmallButton(
                     label: labelOf(s),
                     selected: status == s,
-                    onTap: () => onTapStatus(slot, s),
+                    onTap: () {
+                      Navigator.pop(context); // 아래 창 닫고 기록
+                      onTapStatus(slot, s);
+                    },
                   ),
                 ),
                 if (s != RecordStatus.noMed) SizedBox(width: 8),

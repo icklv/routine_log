@@ -38,6 +38,7 @@ class PillBox extends StatelessWidget {
   final Color point;
   final Color text;
   final VoidCallback? onTakeToday; // 오늘 칸을 눌렀을 때 (먹었어요 기록)
+  final VoidCallback? onHoldToday; // 오늘 칸을 꾹 눌렀을 때 (다른 기록 고르기)
 
   const PillBox({
     super.key,
@@ -45,6 +46,7 @@ class PillBox extends StatelessWidget {
     required this.point,
     required this.text,
     this.onTakeToday,
+    this.onHoldToday,
   });
 
   @override
@@ -57,6 +59,7 @@ class PillBox extends StatelessWidget {
         day: days[i],
         colors: c,
         onTake: days[i].isToday ? onTakeToday : null,
+        onHold: days[i].isToday ? onHoldToday : null,
       ),
     );
 
@@ -100,12 +103,14 @@ class _PillCell extends StatefulWidget {
   final PillDay day;
   final _BoxColors colors;
   final VoidCallback? onTake;
+  final VoidCallback? onHold;
 
   const _PillCell({
     super.key,
     required this.day,
     required this.colors,
     this.onTake,
+    this.onHold,
   });
 
   @override
@@ -125,7 +130,8 @@ class _PillCellState extends State<_PillCell> {
     super.didUpdateWidget(old);
     if (old.day.done != widget.day.done) {
       _flipped = false;
-    } else if (!widget.day.done && widget.day.takenCount > old.day.takenCount) {
+    } else if (!widget.day.done &&
+        widget.day.takenCount > old.day.takenCount) {
       // 여러 번 중 일부만 먹었을 때: 잠깐 열렸다가 다시 닫힘
       _flipped = true;
       final turn = ++_turn;
@@ -162,10 +168,13 @@ class _PillCellState extends State<_PillCell> {
       button: true,
       excludeSemantics: true,
       onTap: _tap,
-      label: '${day.name}요일 ${day.badge ?? ''} ${day.done ? '다 먹었어요' : ''}',
+      onLongPress: widget.onHold,
+      label:
+          '${day.name}요일 ${day.badge ?? ''} ${day.done ? '다 먹었어요' : ''}',
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: _tap,
+        onLongPress: widget.onHold,
         child: SizedBox(
           height: _height,
           child: Stack(
